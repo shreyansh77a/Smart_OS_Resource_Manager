@@ -5,6 +5,7 @@ import json
 import signal
 import asyncio
 import re
+import threading
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 from datetime import datetime
@@ -414,8 +415,42 @@ protected = {str(config.get("protected", DEFAULT_CONFIG["protected"]))}
 
     os.replace(temp_path, path)
 
-# Tracked real demo processes: list of {pid: int, kind: str, proc: Popen}
+# ---------------------------------------------------------------------------
+# Demo Process Registry & Background Reaper
+# ---------------------------------------------------------------------------
+tracked_demo_lock = threading.Lock()
+# Registry of started demo processes: list of {pid: int, kind: str, proc: subprocess.Popen, start_time: float}
 tracked_demo_processes: List[Dict[str, Any]] = []
+
+def reap_demo_processes():
+    """Poll every tracked demo process to reap dead children (zombies) and remove terminated ones."""
+    with tracked_demo_lock:
+        still_running = []
+        for item in tracked_demo_processes:
+            proc = item.get("proc")
+            if proc is not None:
+                try:
+                    # proc.poll() executes os.waitpid(pid, WNOHANG) on Unix, which reaps the zombie
+                    if proc.poll() is None:
+                        still_running.append(item)
+                except Exception:
+                    # Drop invalid / un-pollable processes
+                    pass
+        tracked_demo_processes.clear()
+        tracked_demo_processes.extend(still_running)
+
+def _reaper_worker():
+    """Background daemon task that calls proc.poll() once per second on all tracked demo processes."""
+    while True:
+        try:
+            reap_demo_processes()
+        except Exception:
+            pass
+        time.sleep(1)
+
+# Start background daemon thread
+_reaper_thread = threading.Thread(target=_reaper_worker, daemon=True, name="demo-process-reaper")
+_reaper_thread.start()
 
 # ---------------------------------------------------------------------------
 # FastAPI App
@@ -641,12 +676,13 @@ async def start_demo(demo: DemoStartModel):
             kwargs["start_new_session"] = True
 
         proc = subprocess.Popen(cmd, **kwargs)
-        tracked_demo_processes.append({
-            "pid": proc.pid,
-            "kind": kind,
-            "proc": proc,
-            "start_time": time.time(),
-        })
+        with tracked_demo_lock:
+            tracked_demo_processes.append({
+                "pid": proc.pid,
+                "kind": kind,
+                "proc": proc,
+                "start_time": time.time(),
+            })
         return {"started": True, "kind": kind, "pid": proc.pid, "message": f"Started {kind} (PID {proc.pid})"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to start demo process: {e}")
@@ -659,23 +695,39 @@ async def stop_demo():
         return {"stopped": True, "count": count, "message": f"Stopped {count} simulated demo processes"}
 
     stopped_count = 0
-    for item in list(tracked_demo_processes):
-        proc = item["proc"]
-        pid = item["pid"]
-        try:
-            if proc.poll() is None:
-                if sys.platform != "win32":
-                    try:
-                        os.killpg(os.getpgid(pid), SIGKILL)
-                    except Exception:
-                        proc.kill()
-                else:
-                    proc.kill()
-                stopped_count += 1
-        except Exception:
-            pass
+    with tracked_demo_lock:
+        procs_to_wait = []
+        for item in list(tracked_demo_processes):
+            proc = item.get("proc")
+            pid = item.get("pid")
+            if proc is None:
+                continue
 
-    tracked_demo_processes.clear()
+            try:
+                # If still alive, send SIGKILL
+                if proc.poll() is None:
+                    if sys.platform != "win32":
+                        try:
+                            os.killpg(os.getpgid(pid), SIGKILL)
+                        except Exception:
+                            proc.kill()
+                    else:
+                        proc.kill()
+                    stopped_count += 1
+            except Exception:
+                pass
+
+            procs_to_wait.append(proc)
+
+        # Call proc.wait(timeout=3) on each process to reap it and avoid zombies
+        for proc in procs_to_wait:
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                pass
+
+        tracked_demo_processes.clear()
+
     return {"stopped": True, "count": stopped_count, "message": f"Stopped {stopped_count} demo processes"}
 
 # GET /api/demo
@@ -684,29 +736,31 @@ async def get_demo_status():
     if MOCK_MODE:
         running = []
         for pid, p in mock_simulator.simulated_processes.items():
-            running.append({
-                "pid": pid,
-                "kind": p.get("kind"),
-                "name": p.get("name"),
-                "elapsed": p.get("elapsed", 0),
-                "status": p.get("status"),
-            })
+            if p.get("status") != "killed":
+                running.append({
+                    "pid": pid,
+                    "kind": p.get("kind"),
+                    "name": p.get("name"),
+                    "elapsed": p.get("elapsed", 0),
+                    "status": p.get("status"),
+                })
         return {"running": running}
 
-    running = []
-    for item in list(tracked_demo_processes):
-        proc = item["proc"]
-        if proc.poll() is None:
-            running.append({
-                "pid": item["pid"],
-                "kind": item["kind"],
-                "name": item["kind"],
-                "elapsed": int(time.time() - item["start_time"]),
-            })
-        else:
-            tracked_demo_processes.remove(item)
+    # Call poll() first to reap finished processes and clean registry
+    reap_demo_processes()
 
-    return {"running": running}
+    with tracked_demo_lock:
+        running = []
+        for item in tracked_demo_processes:
+            proc = item.get("proc")
+            if proc is not None and proc.poll() is None:
+                running.append({
+                    "pid": item["pid"],
+                    "kind": item["kind"],
+                    "name": item.get("name", item["kind"]),
+                    "elapsed": int(time.time() - item.get("start_time", time.time())),
+                })
+        return {"running": running}
 
 # Mount static files for assets
 if STATIC_DIR.is_dir():
